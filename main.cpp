@@ -402,7 +402,7 @@ CycleRecord make_cycle_record(
         unique,
         metrics.duplicate_packets,
         metrics.retries,
-        unique == node_count - 1,
+        unique == static_cast<std::uint32_t>(node_count - 1),
     };
 }
 
