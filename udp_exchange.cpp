@@ -26,7 +26,7 @@ constexpr int PACKET_SIZE = 9;
 
 using Clock = std::chrono::steady_clock;
 
-// timing.cpp
+// Функции измерения и записи статистики реализованы в statistics.cpp
 std::FILE* open_csv(const char* path, int node_count);
 Clock::duration write_round(std::FILE* csv, unsigned long long round, int lost, Clock::time_point origin,
                             const Clock::time_point* events, const bool* has, int node_count);
