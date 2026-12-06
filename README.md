@@ -4,10 +4,10 @@
 
 Подключите все ПК к одной локальной сети с поддержкой IPv4 multicast. Каждый ПК принимает UDP на адресе группы `239.10.0.1`, порт `5000`. Если включён межсетевой экран, он должен пропускать эти пакеты от остальных ПК.
 
-Скопируйте `exchange.cpp` и `timing.cpp` на каждый ПК. В папке с файлами выполните:
+Скопируйте `udp_exchange.cpp` и `statistics.cpp` на каждый ПК. В папке с файлами выполните:
 
 ```bash
-g++ -std=c++17 -O2 -Wall -Wextra exchange.cpp timing.cpp -o udp_node
+g++ -std=c++17 -O2 -Wall -Wextra udp_exchange.cpp statistics.cpp -o udp_node
 ip -br -4 addr
 ```
 
