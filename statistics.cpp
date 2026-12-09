@@ -1,12 +1,22 @@
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
 
 using Clock = std::chrono::steady_clock;
 
 // Для корректного открытия таблицы в русской версии Excel используется разделитель «точка с запятой».
 constexpr char CSV_SEP = ';';
 
+// Строгий предел: длительность от 200 мкс включительно считается выбросом.
+constexpr auto OUTLIER_LIMIT = std::chrono::microseconds(200);
+// Размер буфера CSV. Строки накапливаются в памяти и записываются на диск при завершении программы,
+// поэтому запись на диск не задерживает обмен. При переполнении буфера данные сбрасываются на диск.
+constexpr std::size_t CSV_BUFFER_SIZE = 256u * 1024 * 1024;
+
 namespace {
+char* csv_buffer = nullptr;
 unsigned long long measured_rounds = 0;
 unsigned long long outliers = 0;
 unsigned long long lost_packets = 0;
@@ -23,16 +33,24 @@ long long to_ns(Clock::duration d) {
 std::FILE* open_csv(const char* path, int node_count) {
     std::FILE* csv = std::fopen(path, "w");
     if (csv == nullptr) return nullptr;
-    // Буфер уменьшает число обращений к накопителю во время обмена.
-    static char csv_buffer[1024 * 1024];
-    if (std::setvbuf(csv, csv_buffer, _IOFBF, sizeof(csv_buffer)) != 0) {
+    // Буфер заполняется заранее, чтобы страницы памяти не выделялись во время измерений.
+    csv_buffer = static_cast<char*>(std::malloc(CSV_BUFFER_SIZE));
+    if (csv_buffer == nullptr) {
         std::fclose(csv);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    std::memset(csv_buffer, 0, CSV_BUFFER_SIZE);
+    if (std::setvbuf(csv, csv_buffer, _IOFBF, CSV_BUFFER_SIZE) != 0) {
+        std::fclose(csv);
+        std::free(csv_buffer);
+        csv_buffer = nullptr;
+        errno = EIO;
         return nullptr;
     }
     std::fprintf(csv, "round%cexchange_ns%clost", CSV_SEP, CSV_SEP);
     for (int node = 0; node < node_count; ++node) std::fprintf(csv, "%cnode%d_ns", CSV_SEP, node);
     std::fputc('\n', csv);
-    std::fflush(csv);
     return csv;
 }
 
@@ -52,7 +70,7 @@ Clock::duration write_round(std::FILE* csv, unsigned long long round, int lost, 
         if (elapsed > maximum_ns) maximum_ns = elapsed;
         ++measured_rounds;
         sum_ns += elapsed;
-        if (elapsed >= 200000) ++outliers;
+        if (end - origin >= OUTLIER_LIMIT) ++outliers;
     }
     std::fprintf(csv, "%llu%c", round, CSV_SEP);
     if (lost == 0) std::fprintf(csv, "%lld", to_ns(end - origin));
@@ -73,16 +91,27 @@ void write_silent_rounds(std::FILE* csv, unsigned long long first, unsigned long
         for (int node = 0; node < node_count; ++node) std::fputc(CSV_SEP, csv);
         std::fputc('\n', csv);
     }
-    std::fflush(csv);
 }
 
+// Печатает только раунды с потерями и выбросы: вывод в консоль на каждый раунд замедляет обмен.
 void print_round(unsigned long long round, int lost, Clock::duration exchange) {
     if (lost > 0) {
         std::printf("Round %llu: %d packet(s) lost\n", round, lost);
-    } else {
+    } else if (exchange >= OUTLIER_LIMIT) {
         std::printf("Round %llu: %.1f us\n", round, std::chrono::duration<double, std::micro>(exchange).count());
+    } else {
+        return;
     }
     std::fflush(stdout);
+}
+
+int close_csv(std::FILE* csv) {
+    const bool write_error = std::ferror(csv) != 0;
+    const int result = std::fclose(csv);
+    std::free(csv_buffer);
+    csv_buffer = nullptr;
+    if (write_error && result == 0) errno = EIO;
+    return write_error ? EOF : result;
 }
 
 void print_statistics() {

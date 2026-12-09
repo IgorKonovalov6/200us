@@ -1,34 +1,33 @@
 #include <arpa/inet.h>
-#include <poll.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cerrno>
-#include <csignal>
-#include <fstream>
 #include <unistd.h>
-#include "config.hpp"
 
 #ifdef ENABLE_CRASH_TEST
 #include <sys/mman.h>
 #endif
+
+#include "config.h"
 
 // Общее число участников обмена: сервер с ID 0 и клиенты с ID от 1 до NODE_COUNT - 1.
 // Для всех компьютеров используется одно и то же значение этой константы.
 constexpr int NODE_COUNT = 3;
 static_assert(NODE_COUNT >= 2 && NODE_COUNT <= 256, "NODE_COUNT must be 2..256: node ID is sent in one byte");
 
-// Время ожидания сервером недостающих пакетов после последнего принятого пакета.
-// После истечения интервала пакеты отмечаются потерянными и начинается новый раунд.
-constexpr auto LOSS_TIMEOUT = std::chrono::milliseconds(10);
-// При отсутствии пакетов в течение этого времени остальные узлы считаются остановленными.
-constexpr auto SILENCE_TIMEOUT = std::chrono::seconds(5);
-// Максимальное ожидание первого пакета клиентом после запуска.
-constexpr auto START_TIMEOUT = std::chrono::seconds(60);
+// Тайм-ауты (LOSS_TIMEOUT, SILENCE_TIMEOUT, START_TIMEOUT), адрес группы и порт задаются в Config
+// (значения по умолчанию - в config.h, переопределяются конфигурационным файлом):
+// - loss_timeout_ms: ожидание сервером недостающих пакетов после последнего принятого пакета;
+//   после истечения интервала пакеты отмечаются потерянными и начинается новый раунд;
+// - silence_timeout_s: при отсутствии пакетов в течение этого времени узлы считаются остановленными;
+// - start_timeout_s: максимальное ожидание первого пакета клиентом после запуска.
 
 // Формат пакета: 8 байт номера раунда в сетевом порядке и 1 байт ID отправителя.
 constexpr int PACKET_SIZE = 9;
@@ -41,13 +40,8 @@ Clock::duration write_round(std::FILE* csv, unsigned long long round, int lost, 
                             const Clock::time_point* events, const bool* has, int node_count);
 void write_silent_rounds(std::FILE* csv, unsigned long long first, unsigned long long last, int node_count);
 void print_round(unsigned long long round, int lost, Clock::duration exchange);
+int close_csv(std::FILE* csv);
 void print_statistics();
-
-static volatile std::sig_atomic_t stop_requested = 0;
-
-static void handle_sigint(int) {
-    stop_requested = 1;
-}
 
 #ifdef ENABLE_CRASH_TEST
 static int run_crash_test() {
@@ -66,7 +60,7 @@ static int run_crash_test() {
         munmap(mapping, 2 * size);
         return 1;
     }
-    // Выход за границу доступного буфера в защищённую страницу вызывает SIGSEGV.
+    // Запись за границу доступного буфера попадает в защищённую страницу.
     volatile unsigned char* buffer = bytes;
     buffer[size] = 1;
     munmap(mapping, 2 * size);
@@ -82,6 +76,10 @@ struct Round {
     bool has[NODE_COUNT] = {};              // пришёл ли пакет узла (свой - отправлен ли)
     int received = 0;                       // сколько пакетов других узлов пришло
 };
+
+// Ctrl+C и SIGTERM только выставляют флаг: цикл сам закрывает CSV, чтобы данные из буфера попали на диск.
+volatile std::sig_atomic_t stop_requested = 0;
+void on_signal(int) { stop_requested = 1; }
 
 void check(int result, const char* operation) {
     if (result < 0) {
@@ -100,13 +98,22 @@ void send_packet(int fd, const sockaddr_in& group, Round& round, unsigned char i
     unsigned char packet[PACKET_SIZE];
     for (int i = 0; i < 8; ++i) packet[i] = static_cast<unsigned char>(round.number >> (56 - 8 * i));
     packet[8] = id;
-    check(sendto(fd, packet, sizeof(packet), 0,
-                 reinterpret_cast<const sockaddr*>(&group), sizeof(group)), "sendto");
-    round.events[id] = Clock::now();
-    round.has[id] = true;
+    const auto send_deadline = Clock::now() + std::chrono::milliseconds(10);
+    while (!stop_requested) {
+        const auto sent = sendto(fd, packet, sizeof(packet), 0,
+                                 reinterpret_cast<const sockaddr*>(&group), sizeof(group));
+        if (sent >= 0) {
+            round.events[id] = Clock::now();
+            round.has[id] = true;
+            return;
+        }
+        if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && Clock::now() < send_deadline) continue;
+        check(-1, "sendto");
+    }
 }
 
-// Сохраняет результат раунда; сообщения на экран выводятся только при потерях.
+// Записывает каждый раунд в CSV; потерянные пакеты выводятся также в терминал.
 void finish_round(std::FILE* csv, const Round& round, unsigned char id) {
     const int lost = NODE_COUNT - 1 - round.received;
     // На сервере отсчёт начинается перед отправкой, на клиенте — при получении первого пакета раунда.
@@ -123,14 +130,23 @@ void finish_round(std::FILE* csv, const Round& round, unsigned char id) {
 
 int main(int argc, char** argv) {
 #ifdef ENABLE_CRASH_TEST
-    if (argc == 2 && std::strcmp(argv[1], "--test-crash") == 0) {
-        return run_crash_test();
-    }
+    if (argc == 2 && std::strcmp(argv[1], "--test-crash") == 0) return run_crash_test();
 #endif
-    if (argc != 3 && argc != 4) {
-        std::fprintf(stderr, "Usage: ./udp_node <server|1..%d> <local-ip> [csv-file]\n", NODE_COUNT - 1);
+    if (argc < 3 || argc > 5) {
+        std::fprintf(stderr, "Usage: ./udp_node <server|1..%d> <local-ip> [csv-file] [config-file]\n", NODE_COUNT - 1);
         return 1;
     }
+    Config cfg;
+    if (argc == 5) {
+        const char* error = nullptr;
+        if (!load_config(argv[4], cfg, &error)) {
+            std::fprintf(stderr, "Config %s: %s\n", argv[4], error);
+            return 1;
+        }
+    }
+    const auto loss_timeout = std::chrono::milliseconds(cfg.loss_timeout_ms);
+    const auto silence_timeout = std::chrono::seconds(cfg.silence_timeout_s);
+    const auto start_timeout = std::chrono::seconds(cfg.start_timeout_s);
     unsigned char id = 0;
     if (std::strcmp(argv[1], "server") != 0) {
         char* end = nullptr;
@@ -141,27 +157,13 @@ int main(int argc, char** argv) {
         }
         id = static_cast<unsigned char>(value);
     }
-    Config config;
-    std::ifstream config_file("udp.conf", std::ios::binary);
-    if (!config_file) {
-        std::fprintf(stderr, "Cannot open udp.conf\n");
-        return 1;
-    }
-    char config_text[MAX_CONFIG_SIZE + 1];
-    config_file.read(config_text, sizeof(config_text));
-    if (config_file.bad() || !parse_config(
-            std::string_view(config_text, static_cast<std::size_t>(config_file.gcount())), config)) {
-        std::fprintf(stderr, "Invalid udp.conf\n");
-        return 1;
-    }
-
     const int fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(fd, "socket");
 
     sockaddr_in group{};
     group.sin_family = AF_INET;
-    group.sin_port = htons(config.port);
-    group.sin_addr = config.multicast_group;
+    group.sin_port = htons(static_cast<unsigned short>(cfg.port));
+    inet_pton(AF_INET, cfg.group, &group.sin_addr);
 
     ip_mreq membership{};
     membership.imr_multiaddr = group.sin_addr;
@@ -176,10 +178,24 @@ int main(int argc, char** argv) {
                      sizeof(membership.imr_interface)), "IP_MULTICAST_IF");
     check(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership, sizeof(membership)), "IP_ADD_MEMBERSHIP");
 
-    // По умолчанию измерения сохраняются в node<ID>.csv; другое имя задаётся третьим аргументом.
+    // Сокет неблокирующий: узел постоянно опрашивает его, не засыпая, чтобы не терять время на пробуждение.
+    const int flags = fcntl(fd, F_GETFL, 0);
+    check(flags, "F_GETFL");
+    check(fcntl(fd, F_SETFL, flags | O_NONBLOCK), "O_NONBLOCK");
+
+    struct sigaction action{};
+    action.sa_handler = on_signal;
+    sigemptyset(&action.sa_mask);
+    check(sigaction(SIGINT, &action, nullptr), "sigaction SIGINT");
+    check(sigaction(SIGTERM, &action, nullptr), "sigaction SIGTERM");
+
+    // По умолчанию измерения сохраняются в node<ID>.csv; другое имя задаётся третьим аргументом
+    // (приоритетнее) или параметром csv в конфигурационном файле.
     char default_csv[32];
     std::snprintf(default_csv, sizeof(default_csv), "node%u.csv", static_cast<unsigned>(id));
-    const char* csv_path = argc == 4 ? argv[3] : default_csv;
+    const char* csv_path = default_csv;
+    if (cfg.csv[0] != '\0') csv_path = cfg.csv;
+    if (argc >= 4 && std::strcmp(argv[3], "-") != 0) csv_path = argv[3];
     std::FILE* csv = open_csv(csv_path, NODE_COUNT);
     if (csv == nullptr) {
         std::perror(csv_path);
@@ -188,12 +204,7 @@ int main(int argc, char** argv) {
     std::printf("Node %u joined, NODE_COUNT = %d, CSV: %s\n", static_cast<unsigned>(id), NODE_COUNT, csv_path);
     std::fflush(stdout);
 
-    struct sigaction action{};
-    action.sa_handler = handle_sigint;
-    sigemptyset(&action.sa_mask);
-    check(sigaction(SIGINT, &action, nullptr), "sigaction");
     int exit_code = 0;
-
     Round cur;  // данные текущего раунда
     const auto started = Clock::now();
     auto last_packet = started;  // момент получения последнего нужного пакета
@@ -213,8 +224,8 @@ int main(int argc, char** argv) {
         }
 
         const auto now = Clock::now();
-        const auto silence = cur.number == 0 ? START_TIMEOUT : SILENCE_TIMEOUT;
-        auto deadline = (cur.number == 0 ? started : last_packet) + silence;
+        const auto silence = cur.number == 0 ? start_timeout : silence_timeout;
+        const auto deadline = (cur.number == 0 ? started : last_packet) + silence;
         if (now >= deadline) {
             std::fprintf(stderr, "No packets for %lld s, stopping\n", static_cast<long long>(silence.count()));
             exit_code = 1;
@@ -222,31 +233,21 @@ int main(int argc, char** argv) {
         }
         if (id == 0) {
             // По окончании LOSS_TIMEOUT сервер фиксирует потери и переходит к следующему раунду.
-            const auto loss_deadline = std::max(cur.start, last_packet) + LOSS_TIMEOUT;
+            const auto loss_deadline = std::max(cur.start, last_packet) + loss_timeout;
             if (now >= loss_deadline) {
                 finish_round(csv, cur, id);
                 begin_round(cur, cur.number + 1);
                 send_packet(fd, group, cur, id);
                 continue;
             }
-            deadline = std::min(deadline, loss_deadline);
         }
-
-        const auto ms = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-        pollfd event{fd, POLLIN, 0};
-        const int ready = poll(&event, 1, static_cast<int>(ms));
-        if (stop_requested) break;
-        if (ready < 0 && errno == EINTR) continue;
-        check(ready, "poll");
-        if (ready == 0) continue;  // обработка истёкшего срока выполняется в начале цикла
 
         unsigned char packet[PACKET_SIZE];
         const int size = recvfrom(fd, packet, sizeof(packet), MSG_TRUNC, nullptr, nullptr);
-        if (size < 0 && errno == EINTR) {
-            if (stop_requested) break;
-            continue;
+        if (size < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;  // пакета нет, опрашиваем снова
+            check(size, "recvfrom");
         }
-        check(size, "recvfrom");
         const auto arrived = Clock::now();
         if (size != PACKET_SIZE) continue;
         unsigned long long number = 0;
@@ -277,9 +278,11 @@ int main(int argc, char** argv) {
         // Клиент передаёт данные после получения пакета от узла с предыдущим ID.
         if (id != 0 && from == id - 1 && !cur.has[id]) send_packet(fd, group, cur, id);
     }
-    if (std::fclose(csv) != 0) {
-        std::perror("fclose");
+    if (close_csv(csv) != 0) {
+        std::perror("CSV write/close");
         exit_code = 1;
+    } else {
+        std::printf("Stopped, CSV saved\n");
     }
     close(fd);
     print_statistics();
