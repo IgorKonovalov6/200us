@@ -29,8 +29,8 @@ static_assert(NODE_COUNT >= 2 && NODE_COUNT <= 256, "NODE_COUNT must be 2..256: 
 // - silence_timeout_s: при отсутствии пакетов в течение этого времени узлы считаются остановленными;
 // - start_timeout_s: максимальное ожидание первого пакета клиентом после запуска.
 
-// Формат пакета: 8 байт номера раунда в сетевом порядке и 1 байт ID отправителя.
-constexpr int PACKET_SIZE = 9;
+// Формат пакета: 8 байт номера раунда, 1 байт ID отправителя и 1015 нулевых байт.
+constexpr int PACKET_SIZE = 1024;
 
 using Clock = std::chrono::steady_clock;
 
@@ -95,7 +95,7 @@ void begin_round(Round& round, unsigned long long number) {
 }
 
 void send_packet(int fd, const sockaddr_in& group, Round& round, unsigned char id) {
-    unsigned char packet[PACKET_SIZE];
+    unsigned char packet[PACKET_SIZE]{};
     for (int i = 0; i < 8; ++i) packet[i] = static_cast<unsigned char>(round.number >> (56 - 8 * i));
     packet[8] = id;
     const auto send_deadline = Clock::now() + std::chrono::milliseconds(10);
