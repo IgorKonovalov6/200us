@@ -1,13 +1,13 @@
 # UDP-обмен в Linux
 
-Основные файлы — `udp_exchange.cpp` (обмен), `statistics.cpp` (CSV и итоговые показатели), `config.cpp` и `config.h` (конфигурация). В `udp_exchange.cpp` количество участников задаётся `NODE_COUNT = 3`: сервер имеет ID 0, клиенты — 1 и 2. Пакет содержит 1024 байта: 9 служебных байт и 1015 нулевых байт. Узлы передают пакеты группе по очереди.
+Основные файлы — `udp_exchange.cpp` (обмен), `statistics.cpp` (CSV и итоговые показатели), `config.cpp` и `config.h` (конфигурация). В `config.h` количество участников задаётся `NODE_COUNT = 3`: сервер имеет ID 0, клиенты — 1 и 2. Пакет содержит 1024 байта: 9 служебных байт и 1015 нулевых байт. Узлы передают пакеты группе по очереди.
 
 ## Сборка и запуск
 
 Скопируйте на каждый ПК все четыре исходных файла и `example.conf`. Выполните в Linux:
 
 ```bash
-g++ -std=c++17 -O2 -Wall -Wextra udp_exchange.cpp statistics.cpp config.cpp -o udp_node
+g++ -std=c++17 -pthread -O2 -Wall -Wextra udp_exchange.cpp statistics.cpp config.cpp -o udp_node
 ip -br -4 addr
 ```
 
@@ -25,9 +25,9 @@ ip -br -4 addr
 
 ## Замеры
 
-Узел непрерывно опрашивает неблокирующий сокет и может занимать одно ядро примерно на 100%. CSV буферизуется в заранее заполненных 256 МиБ памяти на каждом ПК. При заполнении буфера выполняется запись на накопитель. Недостаток памяти для буфера приводит к сообщению об ошибке запуска.
+Узел непрерывно опрашивает неблокирующий сокет и может занимать одно ядро примерно на 100%. На каждом ПК поток обмена передаёт числа в кольцевую очередь на 65 536 строк. Второй поток формирует строки CSV и записывает их по порядку. Если очередь заполнена, обмен ждёт свободного места. При остановке программа дожидается записи очереди, затем закрывает файл. Ошибка записи завершает программу с ненулевым кодом.
 
-Успешные раунды записываются в CSV. После остановки выводится `Total` с числом измеренных раундов, минимумом, средним, максимумом, числом результатов `>=200 us` и потерями. Для оценки полного обмена используйте итог сервера. Формат CSV сохранён:
+В CSV попадают полные и неполные раунды. После остановки выводится `Total` с числом измеренных раундов, минимумом, средним, максимумом, числом результатов `>=200 us` и потерями. Для оценки полного обмена используйте итог сервера. Формат CSV сохранён:
 
 ```text
 round;exchange_ns;lost;node0_ns;node1_ns;node2_ns
@@ -44,7 +44,7 @@ round;exchange_ns;lost;node0_ns;node1_ns;node2_ns
 При необходимости установите `clang` средствами Linux. Соберите фаззер с тем же `config.cpp`, который используется программой:
 
 ```bash
-clang++ -std=c++17 -g -O1 -fsanitize=fuzzer,address,undefined fuzz_config.cpp config.cpp -o fuzz_config
+clang++ -std=c++17 -pthread -g -O1 -fsanitize=fuzzer,address,undefined fuzz_config.cpp config.cpp -o fuzz_config
 mkdir -p corpus
 cp example.conf corpus/valid.conf
 ./fuzz_config corpus -max_total_time=60 -max_len=131072
@@ -57,7 +57,7 @@ cp example.conf corpus/valid.conf
 Соберите отладочную версию и вызовите тестовую запись за границу доступного буфера в защищённую страницу:
 
 ```bash
-g++ -std=c++17 -g -O0 -DENABLE_CRASH_TEST udp_exchange.cpp statistics.cpp config.cpp -o udp_node_debug
+g++ -std=c++17 -pthread -g -O0 -DENABLE_CRASH_TEST udp_exchange.cpp statistics.cpp config.cpp -o udp_node_debug
 ulimit -c unlimited
 ./udp_node_debug --test-crash
 cat /proc/sys/kernel/core_pattern

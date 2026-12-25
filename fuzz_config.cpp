@@ -7,7 +7,7 @@
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     Config cfg;
     const char* error = nullptr;
-    if (!parse_config(reinterpret_cast<const char*>(data), size, cfg, &error)) {
+    if (!razbor_nastroek(reinterpret_cast<const char*>(data), size, cfg, &error)) {
         // Ошибочный ввод не должен частично менять конфигурацию.
         const Config defaults;
         if (error == nullptr || std::strcmp(cfg.group, defaults.group) != 0 ||
@@ -22,7 +22,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         cfg.group, cfg.port, cfg.loss_timeout_ms, cfg.silence_timeout_s, cfg.start_timeout_s, cfg.csv);
     if (length < 0 || static_cast<std::size_t>(length) >= sizeof(text)) std::abort();
     Config parsed;
-    if (!parse_config(text, static_cast<std::size_t>(length), parsed, &error) ||
+    if (!razbor_nastroek(text, static_cast<std::size_t>(length), parsed, &error) ||
         std::strcmp(cfg.group, parsed.group) != 0 || std::strcmp(cfg.csv, parsed.csv) != 0 ||
         cfg.port != parsed.port || cfg.loss_timeout_ms != parsed.loss_timeout_ms ||
         cfg.silence_timeout_s != parsed.silence_timeout_s || cfg.start_timeout_s != parsed.start_timeout_s) {
