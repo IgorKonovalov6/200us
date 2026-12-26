@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
         ++cur.received;
         last_packet = arrived; // обновляет время последнего принятого пакета
         // когда отправлять пакет, очередность
-        if (((id == 1 && from == 0) || (id == 2 && from == 1)) && !cur.has[id]) {
+        if (from == id - 1) {
             if (!peredacha(fd, group, cur, id)) exit_code = 1;
         }
     }
