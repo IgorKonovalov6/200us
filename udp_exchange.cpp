@@ -42,9 +42,11 @@ void vyvod_statistiki();
 
 #ifdef ENABLE_CRASH_TEST
 static int test_padeniya() {
+    // получаем размер страницы памяти
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return 1;
     const auto size = static_cast<std::size_t>(page_size);
+    // выделяем две страницы памяти
     void* mapping = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) {
@@ -52,6 +54,7 @@ static int test_padeniya() {
         return 1;
     }
     auto* bytes = static_cast<unsigned char*>(mapping);
+    // запрещаем доступ к второй странице
     if (mprotect(bytes + size, size, PROT_NONE) != 0) {
         std::perror("mprotect");
         munmap(mapping, 2 * size);
@@ -86,19 +89,22 @@ void proverka_oshibki(int result, const char* operation) {
         std::exit(1);
     }
 }
-
+//обнуляет предыдущий, устанавливает новый номер, запоминает время начала раунда.
 void nachalo_raunda(Round& round, unsigned long long number) {
     round = Round{};
     round.number = number;
     round.start = Clock::now();
 }
-
+// дескриптор сокета, адрес и порт, текущий раунд и номер компа
 bool peredacha(int fd, const sockaddr_in& group, Round& round, unsigned char id) {
     unsigned char packet[PACKET_SIZE]{};
+    // записываем номер раунда, разиваем номер на 8 отдельный байт и старшим вперед
     for (int i = 0; i < 8; ++i) packet[i] = static_cast<unsigned char>(round.number >> (56 - 8 * i));
+    //id отправителя
     packet[8] = id;
     const auto send_deadline = Clock::now() + std::chrono::milliseconds(10);
     while (!stop_requested) {
+        //отправляем пакет, через какой сокет, что, сколько, куда, размер адреса
         const auto sent = sendto(fd, packet, sizeof(packet), 0,
                                  reinterpret_cast<const sockaddr*>(&group), sizeof(group));
         if (sent >= 0) {
@@ -116,6 +122,7 @@ bool peredacha(int fd, const sockaddr_in& group, Round& round, unsigned char id)
 
 // Записывает каждый раунд в CSV; потерянные пакеты выводятся также в терминал.
 void zavershenie_raunda(const Round& round, unsigned char id) {
+    //кол потерянный пакетов
     const int lost = NODE_COUNT - 1 - round.received;
     // На сервере отсчёт начинается перед отправкой, на клиенте — при получении первого пакета раунда.
     Clock::time_point origin = round.start;
@@ -128,7 +135,7 @@ void zavershenie_raunda(const Round& round, unsigned char id) {
     zapis_raunda(round.number, lost, origin, round.events, round.has);
     if (lost > 0) vyvod_raunda(round.number, lost);
 }
-
+// количество аргументов, массив аргументов.
 int main(int argc, char** argv) {
 #ifdef ENABLE_CRASH_TEST
     if (argc == 2 && std::strcmp(argv[1], "--test-crash") == 0) return test_padeniya();
@@ -158,13 +165,15 @@ int main(int argc, char** argv) {
         }
         id = static_cast<unsigned char>(value);
     }
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    //создание сокета.
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0); // IPv4, UDP, протокол по умолчанию
     proverka_oshibki(fd, "socket");
 
+    //настройка multicast
     sockaddr_in group{};
     group.sin_family = AF_INET;
-    group.sin_port = htons(static_cast<unsigned short>(cfg.port));
-    inet_pton(AF_INET, cfg.group, &group.sin_addr);
+    group.sin_port = htons(static_cast<unsigned short>(cfg.port)); //номер порта в сетевой порядок байтов
+    inet_pton(AF_INET, cfg.group, &group.sin_addr); // ip-адрес из текста в двоичный формат
 
     ip_mreq membership{};
     membership.imr_multiaddr = group.sin_addr;
@@ -173,22 +182,25 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int reuse = 1;
-    proverka_oshibki(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), "SO_REUSEADDR");
+    // настройка сокета
+    proverka_oshibki(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), "SO_REUSEADDR"); // SO_REUSEADDR-разрешение повторного использования адреса
+    // привязка сокета к адресу и порту, чтобы принимать пакеты, адресованные multicast-группе.
     proverka_oshibki(bind(fd, reinterpret_cast<const sockaddr*>(&group), sizeof(group)), "bind");
     proverka_oshibki(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &membership.imr_interface,
-                     sizeof(membership.imr_interface)), "IP_MULTICAST_IF");
-    proverka_oshibki(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership, sizeof(membership)), "IP_ADD_MEMBERSHIP");
+                     sizeof(membership.imr_interface)), "IP_MULTICAST_IF"); // выбор интерфейса отправки
+    proverka_oshibki(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership, sizeof(membership)), "IP_ADD_MEMBERSHIP"); // присоединение к multicast-группе
 
     // Сокет неблокирующий: узел постоянно опрашивает его, не засыпая, чтобы не терять время на пробуждение.
     const int flags = fcntl(fd, F_GETFL, 0);
     proverka_oshibki(flags, "F_GETFL");
     proverka_oshibki(fcntl(fd, F_SETFL, flags | O_NONBLOCK), "O_NONBLOCK");
 
+    // регистрирует обработчик сигналов
     struct sigaction action{};
     action.sa_handler = obrabotka_signala;
     sigemptyset(&action.sa_mask);
-    proverka_oshibki(sigaction(SIGINT, &action, nullptr), "sigaction SIGINT");
-    proverka_oshibki(sigaction(SIGTERM, &action, nullptr), "sigaction SIGTERM");
+    proverka_oshibki(sigaction(SIGINT, &action, nullptr), "sigaction SIGINT"); // Ctrl+C
+    proverka_oshibki(sigaction(SIGTERM, &action, nullptr), "sigaction SIGTERM"); // запрос на завершение
 
     // По умолчанию измерения сохраняются в node<ID>.csv; другое имя задаётся третьим аргументом
     // (приоритетнее) или параметром csv в конфигурационном файле.
@@ -204,13 +216,14 @@ int main(int argc, char** argv) {
     std::printf("Node %u joined, NODE_COUNT = %d, CSV: %s\n", static_cast<unsigned>(id), NODE_COUNT, csv_path);
     std::fflush(stdout);
 
-    int exit_code = 0;
+    int exit_code = 0; // код завершение, 0-нет ошибок, 1-есть
+    // обмен данными 
     Round cur;  // данные текущего раунда
-    const auto started = Clock::now();
+    const auto started = Clock::now(); // время запуска обмена
     auto last_packet = started;  // момент получения последнего нужного пакета
     if (id == 0) {
         nachalo_raunda(cur, 1);
-        if (!peredacha(fd, group, cur, id)) exit_code = 1;
+        if (!peredacha(fd, group, cur, id)) exit_code = 1; // формирует отправку и прием пакета
     }
 
     // Обмен выполняется непрерывно до Ctrl+C; потеря отдельных пакетов его не останавливает.
@@ -225,16 +238,17 @@ int main(int argc, char** argv) {
         }
 
         if (stop_requested) break;
-        const auto now = Clock::now();
-        const auto silence = cur.number == 0 ? start_timeout : silence_timeout;
-        const auto deadline = (cur.number == 0 ? started : last_packet) + silence;
+        const auto now = Clock::now(); // сохраняет текущее время
+        const auto silence = cur.number == 0 ? start_timeout : silence_timeout; // ожидание первого пакета, макс время ожидания поступления пакета после начала
+        const auto deadline = (cur.number == 0 ? started : last_packet) + silence; // крайнее время ождания
         if (now >= deadline) {
             std::fprintf(stderr, "No packets for %lld s, stopping\n", static_cast<long long>(silence.count()));
             exit_code = 1;
             break;
         }
+        // проверка потери пакетов на сервере
         if (id == 0) {
-            // По окончании LOSS_TIMEOUT сервер фиксирует потери и переходит к следующему раунду.
+            // По окончании LOSS_TIMEOUT=10мс сервер фиксирует потери и переходит к следующему раунду.
             const auto loss_deadline = std::max(cur.start, last_packet) + loss_timeout;
             if (now >= loss_deadline) {
                 zavershenie_raunda(cur, id);
@@ -245,19 +259,22 @@ int main(int argc, char** argv) {
         }
 
         unsigned char packet[PACKET_SIZE];
+        // прием данных
+        // декстриптор сокета, буфер для получения, размер буфера, фактический размер пакета, адрес отправителя.
         const int size = recvfrom(fd, packet, sizeof(packet), MSG_TRUNC, nullptr, nullptr);
+        // обработка отсутсвия пакетов
         if (size < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;  // пакета нет, опрашиваем снова
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;  // сейчас нет доступных, потребовала ожидание, системный вызов был прерван сигналом
             std::perror("recvfrom");
             exit_code = 1;
             break;
         }
-        const auto arrived = Clock::now();
-        if (size != PACKET_SIZE) continue;
+        const auto arrived = Clock::now(); // время получения пакета
+        if (size != PACKET_SIZE) continue; // размер полученного 
         unsigned long long number = 0;
-        for (int i = 0; i < 8; ++i) number = (number << 8) | packet[i];
-        const int from = packet[8];
-        // Пропускаем собственный multicast-пакет и пакеты с неизвестным ID.
+        for (int i = 0; i < 8; ++i) number = (number << 8) | packet[i]; // номер раунда и отправителя
+        const int from = packet[8]; // ID отправителя
+        // Проверка отправителя и номер раунда
         if (from == id || from >= NODE_COUNT) continue;
         if (cur.number == 0) nachalo_raunda(cur, number);  // клиент присоединяется к текущему обмену
         if (number < cur.number) continue;  // запоздавший пакет прошлого раунда уже учтён как потерянный
@@ -265,6 +282,7 @@ int main(int argc, char** argv) {
             if (id == 0) continue;  // сервер всегда задаёт номер нового раунда
             // При переходе к новому раунду недостающие пакеты предыдущего считаются потерянными.
             zavershenie_raunda(cur, id);
+            // проверка полностью пропущенных 
             if (number > cur.number + 1) {
                 // На этот компьютер не поступило ни одного пакета за несколько раундов.
                 zapis_propuskov(cur.number + 1, number - 1);
@@ -274,13 +292,14 @@ int main(int argc, char** argv) {
             }
             nachalo_raunda(cur, number);
         }
+        // сохранение полученной информации 
         if (cur.has[from]) continue;  // повторный пакет
-        cur.has[from] = true;
-        cur.events[from] = arrived;
+        cur.has[from] = true; // отмечает получение
+        cur.events[from] = arrived; // сохраняет время
         ++cur.received;
-        last_packet = arrived;
-        // Клиент передаёт данные после получения пакета от узла с предыдущим ID.
-        if (id != 0 && from == id - 1 && !cur.has[id]) {
+        last_packet = arrived; // обновляет время последнего принятого пакета
+        // когда отправлять пакет, очередность
+        if (((id == 1 && from == 0) || (id == 2 && from == 1)) && !cur.has[id]) {
             if (!peredacha(fd, group, cur, id)) exit_code = 1;
         }
     }
